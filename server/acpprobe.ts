@@ -21,7 +21,9 @@ import { acpAuthMethods, type AcpAuthMethod } from './loginmethods.ts';
 // Fails closed: wherever several people share the machine, only the wrapper starts an agent (like agy and acpFlavor).
 const perPerson = () => isMultiplayer();
 
-const WIN_BIN_EXTS = ['.exe', '.cmd', '.bat', '.com'] as const;
+// Only extensions CreateProcess can launch directly; .cmd/.bat shims require
+// cmd.exe routing in acpSpawn and are deferred to a follow-up Windows-tested PR.
+const WIN_BIN_EXTS = ['.exe', '.com'] as const;
 
 // Resolve a single binary candidate. On Windows, CreateProcess cannot launch
 // extensionless files (e.g. POSIX hardlinks or npm's extensionless shims), so
@@ -50,34 +52,6 @@ export function splitPathEnv(
   if (!pathEnv) return [];
   if (platform !== 'win32') return pathEnv.split(':').filter(Boolean);
   return pathEnv.split(';').map((d) => d.trim().replace(/^"|"$/g, '')).filter(Boolean);
-}
-
-// Quote a single token for `cmd.exe /d /s /c` with windowsVerbatimArguments.
-// Uses `""` instead of `\"` so cmd.exe's quote state stays balanced around
-// metacharacters (&|<>()^) while MSVCRT CommandLineToArgvW still decodes a
-// literal quote, and breaks out of quotes for `%` to block Phase-1 env expansion.
-export function quoteCmdArg(arg: string): string {
-  if (/[\r\n\0]/.test(arg)) throw new Error('cmd.exe argument cannot contain NUL or newline characters');
-  if (arg.length === 0) return '""';
-  if (/^[A-Za-z0-9_./:\\-]+$/.test(arg)) return arg;
-  const escaped = arg.replace(/(\\*)"/g, '$1$1""').replace(/(\\+)$/, '$1$1');
-  return `"${escaped}"`.replace(/%/g, '"^%"');
-}
-
-// Route Windows .cmd/.bat shims through cmd.exe /d /s /c with verbatim args;
-// leave .exe/.com and all non-Windows spawns untouched.
-export function resolveSpawnCommand(
-  bin: string,
-  args: string[],
-  env: NodeJS.ProcessEnv = process.env,
-  platform: NodeJS.Platform = process.platform,
-): { command: string; args: string[]; windowsVerbatimArguments?: boolean } {
-  if (platform !== 'win32' || !/\.(cmd|bat)$/i.test(bin)) return { command: bin, args };
-  const comspec = env.ComSpec || env.COMSPEC || 'cmd.exe';
-  const cmdLine = [bin, ...args].map(quoteCmdArg).join(' ');
-  // `/d` disables registry AutoRun (prevents stdout pollution on ACP stdio);
-  // `/s` strips exactly the outermost quote pair around cmdLine.
-  return { command: comspec, args: ['/d', '/s', '/c', `"${cmdLine}"`], windowsVerbatimArguments: true };
 }
 
 /** The agent's CLI here: on a shared server the pinned one (the wrapper runs only that); else a person's own install
@@ -131,14 +105,7 @@ export function acpSpawn(spec: AcpAgentSpec, person: string | null | undefined, 
   // `o.env`: the provider's own API key (KIRO_API_KEY, …; providers.ts agentKeyEnv).
   // `o.zone`: the person's TZ for an agent turn (runner.ts sessionZoneEnv, #2864).
   const env = { ...base, ...agentEnv(spec, base.PATH ?? ''), ...(o.zone ?? {}), ...(o.env ?? {}) };
-  const { command, args: spawnArgs, windowsVerbatimArguments } = resolveSpawnCommand(bin, args, env);
-  return spawn(command, spawnArgs, {
-    cwd: o.cwd ?? os.homedir(),
-    env,
-    stdio: ['pipe', 'pipe', 'pipe'],
-    shell: false,
-    ...(windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
-  });
+  return spawn(bin, args, { cwd: o.cwd ?? os.homedir(), env, stdio: ['pipe', 'pipe', 'pipe'] });
 }
 
 export const notInstalled = (spec: AcpAgentSpec) =>

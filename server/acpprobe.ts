@@ -21,15 +21,89 @@ import { acpAuthMethods, type AcpAuthMethod } from './loginmethods.ts';
 // Fails closed: wherever several people share the machine, only the wrapper starts an agent (like agy and acpFlavor).
 const perPerson = () => isMultiplayer();
 
+const WIN_BIN_EXTS = ['.exe', '.cmd', '.bat', '.com'] as const;
+
+// Resolve a single binary candidate. On Windows, CreateProcess cannot launch
+// extensionless files (e.g. POSIX hardlinks or npm's extensionless shims), so
+// probe runnable extensions in preference order and skip extensionless matches.
+export function resolveBinCandidate(
+  candidate: string,
+  platform: NodeJS.Platform = process.platform,
+  exists: (p: string) => boolean = fs.existsSync,
+): string | null {
+  if (platform !== 'win32') return exists(candidate) ? candidate : null;
+  const ext = path.win32.extname(candidate).toLowerCase();
+  if ((WIN_BIN_EXTS as readonly string[]).includes(ext)) return exists(candidate) ? candidate : null;
+  for (const e of WIN_BIN_EXTS) {
+    const withExt = candidate + e;
+    if (exists(withExt)) return withExt;
+  }
+  return null;
+}
+
+// Split PATH using the target platform's delimiter so Windows drive colons
+// (C:\...) are preserved; strip optional quotes around Windows PATH entries.
+export function splitPathEnv(
+  pathEnv: string | undefined,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  if (!pathEnv) return [];
+  if (platform !== 'win32') return pathEnv.split(':').filter(Boolean);
+  return pathEnv.split(';').map((d) => d.trim().replace(/^"|"$/g, '')).filter(Boolean);
+}
+
+// Quote a single token for `cmd.exe /d /s /c` with windowsVerbatimArguments.
+// Uses `""` instead of `\"` so cmd.exe's quote state stays balanced around
+// metacharacters (&|<>()^) while MSVCRT CommandLineToArgvW still decodes a
+// literal quote, and breaks out of quotes for `%` to block Phase-1 env expansion.
+export function quoteCmdArg(arg: string): string {
+  if (/[\r\n\0]/.test(arg)) throw new Error('cmd.exe argument cannot contain NUL or newline characters');
+  if (arg.length === 0) return '""';
+  if (/^[A-Za-z0-9_./:\\-]+$/.test(arg)) return arg;
+  const escaped = arg.replace(/(\\*)"/g, '$1$1""').replace(/(\\+)$/, '$1$1');
+  return `"${escaped}"`.replace(/%/g, '"^%"');
+}
+
+// Route Windows .cmd/.bat shims through cmd.exe /d /s /c with verbatim args;
+// leave .exe/.com and all non-Windows spawns untouched.
+export function resolveSpawnCommand(
+  bin: string,
+  args: string[],
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): { command: string; args: string[]; windowsVerbatimArguments?: boolean } {
+  if (platform !== 'win32' || !/\.(cmd|bat)$/i.test(bin)) return { command: bin, args };
+  const comspec = env.ComSpec || env.COMSPEC || 'cmd.exe';
+  const cmdLine = [bin, ...args].map(quoteCmdArg).join(' ');
+  // `/d` disables registry AutoRun (prevents stdout pollution on ACP stdio);
+  // `/s` strips exactly the outermost quote pair around cmdLine.
+  return { command: comspec, args: ['/d', '/s', '/c', `"${cmdLine}"`], windowsVerbatimArguments: true };
+}
+
 /** The agent's CLI here: on a shared server the pinned one (the wrapper runs only that); else a person's own install
  *  first (~/.local/bin, the agent's own folders in the home (`homeBins`), Homebrew, the PATH), then the pinned one. TASKDESK_ACP_<ID>_BIN points a test at a stand-in. */
-export function acpBin(spec: AcpAgentSpec): string | null {
-  const override = process.env[`TASKDESK_ACP_${spec.id.toUpperCase().replace(/-/g, '_')}_BIN`];
-  if (override) return fs.existsSync(override) ? override : null;
-  if (perPerson()) return fs.existsSync(spec.system) ? spec.system : null;
-  const dirs = [path.join(os.homedir(), '.local/bin'), ...(spec.homeBins ?? []).map((d) => path.join(os.homedir(), d)), '/opt/homebrew/bin', '/usr/local/bin', ...(process.env.PATH ?? '').split(':').filter(Boolean)];
-  for (const d of dirs) if (fs.existsSync(path.join(d, spec.bin))) return path.join(d, spec.bin);
-  return fs.existsSync(spec.system) ? spec.system : null;
+export function acpBin(
+  spec: AcpAgentSpec,
+  platform: NodeJS.Platform = process.platform,
+  exists: (p: string) => boolean = fs.existsSync,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  const override = env[`TASKDESK_ACP_${spec.id.toUpperCase().replace(/-/g, '_')}_BIN`];
+  if (override) return resolveBinCandidate(override, platform, exists);
+  if (perPerson()) return resolveBinCandidate(spec.system, platform, exists);
+  const p = platform === 'win32' ? path.win32 : path;
+  const home = os.homedir();
+  const dirs = [
+    p.join(home, '.local', 'bin'),
+    ...(spec.homeBins ?? []).map((d) => p.join(home, d)),
+    ...(platform === 'win32' ? [] : ['/opt/homebrew/bin', '/usr/local/bin']),
+    ...splitPathEnv(env.PATH ?? env.Path, platform),
+  ];
+  for (const d of dirs) {
+    const found = resolveBinCandidate(p.join(d, spec.bin), platform, exists);
+    if (found) return found;
+  }
+  return resolveBinCandidate(spec.system, platform, exists);
 }
 
 /** The person's home, where a shared server's agent starts when no folder is given. */
@@ -57,7 +131,14 @@ export function acpSpawn(spec: AcpAgentSpec, person: string | null | undefined, 
   // `o.env`: the provider's own API key (KIRO_API_KEY, …; providers.ts agentKeyEnv).
   // `o.zone`: the person's TZ for an agent turn (runner.ts sessionZoneEnv, #2864).
   const env = { ...base, ...agentEnv(spec, base.PATH ?? ''), ...(o.zone ?? {}), ...(o.env ?? {}) };
-  return spawn(bin, args, { cwd: o.cwd ?? os.homedir(), env, stdio: ['pipe', 'pipe', 'pipe'] });
+  const { command, args: spawnArgs, windowsVerbatimArguments } = resolveSpawnCommand(bin, args, env);
+  return spawn(command, spawnArgs, {
+    cwd: o.cwd ?? os.homedir(),
+    env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    shell: false,
+    ...(windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+  });
 }
 
 export const notInstalled = (spec: AcpAgentSpec) =>

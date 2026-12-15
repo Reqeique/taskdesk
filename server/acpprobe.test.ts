@@ -25,7 +25,7 @@ process.env.TASKDESK_RUNAS_WRAPPER = path.join(dir, 'taskdesk-as');
 const person = (id: string) => ({ id, name: id, logins: [`${id}@example.com`], linuxUser: `td-${id}`, admin: false, git: { name: id, email: `${id}@example.com` }, gateway: { port: 1 }, accountOrder: [], allowAgentWake: 'notify' });
 fs.writeFileSync(path.join(data, 'people.json'), JSON.stringify({ people: [person('sam'), person('kim')] }));
 
-const { acpRun, learnedAll, mayProbe, openAgent, remember } = await import('./acpprobe.ts');
+const { acpRun, learnedAll, mayProbe, openAgent, remember, resolveBinCandidate, splitPathEnv, quoteCmdArg, resolveSpawnCommand } = await import('./acpprobe.ts');
 const { agentSpec } = await import('./acpagents.ts');
 after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
@@ -62,3 +62,89 @@ test('a status check starts the agent only for people who use it', () => {
   assert.equal(mayProbe(spec, 'kim'), true);
   assert.equal(mayProbe(agentSpec('gemini')!, 'kim'), false);
 });
+
+// Windows ACP start (#3273): extension probing, PATH delimiter, .cmd/.bat shim routing. Pure helpers, platform injected.
+const mockExists = (files: string[]) => {
+  const set = new Set(files);
+  return (p: string) => set.has(p);
+};
+
+test('resolveBinCandidate prefers .exe over .cmd, .bat, .com on win32', () => {
+  const base = 'C:\\Users\\me\\.local\\bin\\opencode';
+  const exists = mockExists([base, `${base}.com`, `${base}.bat`, `${base}.cmd`, `${base}.exe`]);
+  assert.equal(resolveBinCandidate(base, 'win32', exists), `${base}.exe`);
+  const noExe = mockExists([base, `${base}.bat`, `${base}.cmd`]);
+  assert.equal(resolveBinCandidate(base, 'win32', noExe), `${base}.cmd`);
+  const onlyBat = mockExists([`${base}.bat`, `${base}.com`]);
+  assert.equal(resolveBinCandidate(base, 'win32', onlyBat), `${base}.bat`);
+  const onlyCom = mockExists([`${base}.com`]);
+  assert.equal(resolveBinCandidate(base, 'win32', onlyCom), `${base}.com`);
+});
+
+test('resolveBinCandidate skips extensionless files on win32 but keeps them on posix', () => {
+  const winBase = 'C:\\Users\\me\\.local\\bin\\opencode';
+  assert.equal(resolveBinCandidate(winBase, 'win32', mockExists([winBase])), null);
+  const posixBase = '/home/me/.local/bin/opencode';
+  assert.equal(resolveBinCandidate(posixBase, 'linux', mockExists([posixBase])), posixBase);
+  assert.equal(resolveBinCandidate(posixBase, 'darwin', mockExists([`${posixBase}.exe`])), null);
+});
+
+test('resolveBinCandidate handles already-extensioned and dotted names on win32', () => {
+  const explicit = 'C:\\tools\\opencode.CMD';
+  assert.equal(resolveBinCandidate(explicit, 'win32', mockExists([explicit])), explicit);
+  assert.equal(resolveBinCandidate(explicit, 'win32', mockExists([`${explicit}.exe`])), null);
+  const dotted = 'C:\\tools\\python3.11';
+  assert.equal(resolveBinCandidate(dotted, 'win32', mockExists([`${dotted}.exe`])), `${dotted}.exe`);
+});
+
+test('splitPathEnv uses platform delimiter and strips Windows quotes', () => {
+  const winPath = 'C:\\Windows\\System32;"C:\\Program Files\\nodejs";C:\\Users\\me\\AppData\\Roaming\\npm;;';
+  assert.deepEqual(splitPathEnv(winPath, 'win32'), [
+    'C:\\Windows\\System32',
+    'C:\\Program Files\\nodejs',
+    'C:\\Users\\me\\AppData\\Roaming\\npm',
+  ]);
+  assert.deepEqual(splitPathEnv('/usr/bin:/usr/local/bin::/opt/bin', 'linux'), [
+    '/usr/bin',
+    '/usr/local/bin',
+    '/opt/bin',
+  ]);
+});
+
+test('resolveSpawnCommand leaves non-Windows and non-shim Windows binaries untouched', () => {
+  assert.deepEqual(
+    resolveSpawnCommand('/usr/bin/opencode.cmd', ['acp'], {}, 'linux'),
+    { command: '/usr/bin/opencode.cmd', args: ['acp'] },
+  );
+  assert.deepEqual(
+    resolveSpawnCommand('C:\\tools\\opencode.exe', ['acp', '--dir', 'C:\\my dir'], {}, 'win32'),
+    { command: 'C:\\tools\\opencode.exe', args: ['acp', '--dir', 'C:\\my dir'] },
+  );
+});
+
+test('resolveSpawnCommand routes .cmd/.bat shims through cmd.exe with safe quoting', () => {
+  const res = resolveSpawnCommand(
+    'C:\\Program Files\\npm\\opencode.cmd',
+    ['acp', '--cwd', 'C:\\my projects\\foo\\', 'a"&b', '%PATH%', ''],
+    { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+    'win32',
+  );
+  assert.equal(res.command, 'C:\\Windows\\System32\\cmd.exe');
+  assert.equal(res.windowsVerbatimArguments, true);
+  assert.deepEqual(res.args, [
+    '/d',
+    '/s',
+    '/c',
+    '""C:\\Program Files\\npm\\opencode.cmd" acp --cwd "C:\\my projects\\foo\\\\" "a""&b" ""^%"PATH"^%"" """',
+  ]);
+  const batFallback = resolveSpawnCommand('C:\\tools\\agent.BAT', ['run'], {}, 'win32');
+  assert.equal(batFallback.command, 'cmd.exe');
+  assert.deepEqual(batFallback.args, ['/d', '/s', '/c', '"C:\\tools\\agent.BAT run"']);
+});
+
+test('quoteCmdArg rejects NUL and newline characters', () => {
+  assert.throws(() => quoteCmdArg('ok\necho pwned'), /newline/);
+  assert.throws(() => quoteCmdArg('ok\recho pwned'), /newline/);
+  assert.throws(() => quoteCmdArg('ok\0bad'), /NUL/);
+});
+
